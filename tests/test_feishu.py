@@ -340,6 +340,9 @@ class TestFeishuCard:
         "kwargs",
         [
             {"text": "x", "title": "t", "template": "pink"},
+            {"text": "x", "title": "t", "template": ["red"]},
+            {"text": "x", "title": "t", "template": {"red": 1}},
+            {"text": "x", "title": "t", "template": 1},
             {"text": "x", "template": "red"},
             {"text": "", "title": "t"},
             {"text": "x", "title": 1},
