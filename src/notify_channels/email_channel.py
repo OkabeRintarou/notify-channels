@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import math
+import re
 import smtplib
 import ssl
 from dataclasses import dataclass, field
@@ -15,14 +17,30 @@ from .exceptions import ConfigurationError, MessageError, SendError
 Recipients = Union[str, Sequence[str]]
 
 
+_ATEXT = r"[A-Za-z0-9!#$%&'*+/=?^_`{|}~-]+"
+_LABEL = r"[A-Za-z0-9](?:[A-Za-z0-9-]*[A-Za-z0-9])?"
+# Plain ASCII addr-spec only: no display names, angle brackets, whitespace or ESMTP parameters.
+_ADDR_SPEC = re.compile(rf"{_ATEXT}(?:\.{_ATEXT})*@{_LABEL}(?:\.{_LABEL})*", re.ASCII)
+
+# Every character str.splitlines() treats as a line boundary.
+_LINE_BREAKS = frozenset("\n\r\x0b\x0c\x1c\x1d\x1e\x85\u2028\u2029")
+
+
+def _check_address(addr: object, field_name: str) -> str:
+    if not isinstance(addr, str) or not _ADDR_SPEC.fullmatch(addr):
+        raise ConfigurationError(f"{field_name}: invalid email address {addr!r}")
+    return addr
+
+
 def _normalize_addresses(value: Recipients, field_name: str) -> Tuple[str, ...]:
-    items = (value,) if isinstance(value, str) else tuple(value)
-    for addr in items:
-        if not isinstance(addr, str) or "@" not in addr or addr.strip() != addr:
-            raise ConfigurationError(f"{field_name}: invalid email address {addr!r}")
-        if "\r" in addr or "\n" in addr or "," in addr:
-            raise ConfigurationError(f"{field_name}: invalid email address {addr!r}")
-    return items
+    if isinstance(value, str):
+        items: Tuple[object, ...] = (value,)
+    else:
+        try:
+            items = tuple(value)
+        except TypeError:
+            raise ConfigurationError(f"{field_name} must be an address or a sequence of addresses") from None
+    return tuple(_check_address(addr, field_name) for addr in items)
 
 
 @dataclass(frozen=True)
@@ -56,9 +74,14 @@ class EmailConfig:
         if isinstance(port, bool) or not isinstance(port, int) or not 0 < port < 65536:
             raise ConfigurationError(f"port must be an integer in 1..65535, got {port!r}")
         object.__setattr__(self, "port", port)
-        if isinstance(self.timeout, bool) or not isinstance(self.timeout, (int, float)) or self.timeout <= 0:
-            raise ConfigurationError("timeout must be a positive number")
-        (sender,) = _normalize_addresses(self.sender, "sender")
+        if (
+            isinstance(self.timeout, bool)
+            or not isinstance(self.timeout, (int, float))
+            or not math.isfinite(self.timeout)
+            or self.timeout <= 0
+        ):
+            raise ConfigurationError("timeout must be a positive finite number")
+        _check_address(self.sender, "sender")
         recipients = _normalize_addresses(self.recipients, "recipients")
         if not recipients:
             raise ConfigurationError("recipients must contain at least one address")
@@ -72,7 +95,7 @@ class EmailConfig:
 
 
 def _check_header(name: str, value: str, exc: type) -> None:
-    if not isinstance(value, str) or "\r" in value or "\n" in value:
+    if not isinstance(value, str) or any(ch in _LINE_BREAKS for ch in value):
         raise exc(f"{name} must be a single-line string")
 
 

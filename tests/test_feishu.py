@@ -3,14 +3,18 @@ from __future__ import annotations
 import base64
 import hashlib
 import hmac
+import http.client
 import io
 import json
+import threading
 import urllib.error
+from http.server import BaseHTTPRequestHandler, HTTPServer
 from typing import Any
 from unittest import mock
 
 import pytest
 
+from notify_channels import feishu_channel
 from notify_channels import (
     ConfigurationError,
     FeishuChannel,
@@ -36,7 +40,7 @@ def fake_response(body: Any) -> mock.MagicMock:
 
 @pytest.fixture
 def urlopen():
-    with mock.patch("notify_channels.feishu_channel.urllib.request.urlopen") as m:
+    with mock.patch.object(feishu_channel._OPENER, "open") as m:
         m.return_value = fake_response({"code": 0, "msg": "success", "data": {}})
         yield m
 
@@ -59,11 +63,28 @@ class TestFeishuConfig:
             {"webhook_url": URL, "secret": 123},
             {"webhook_url": URL, "timeout": 0},
             {"webhook_url": URL, "timeout": True},
+            {"webhook_url": URL, "timeout": float("nan")},
+            {"webhook_url": URL, "timeout": float("inf")},
+            {"webhook_url": "https://:8080/hook/x"},
+            {"webhook_url": "https://host:99999/hook/x"},
+            {"webhook_url": "https://host:abc/hook/x"},
+            {"webhook_url": "https://[::1/hook/x"},
+            {"webhook_url": URL + "\nfoo"},
+            {"webhook_url": URL + " foo"},
+            {"webhook_url": " " + URL},
+            {"webhook_url": URL + "\x00"},
+            {"webhook_url": URL + "\u2028"},
+            {"webhook_url": URL + "é"},
         ],
     )
     def test_invalid(self, kwargs: dict) -> None:
         with pytest.raises(ConfigurationError):
             FeishuConfig(**kwargs)
+
+    def test_error_does_not_echo_url(self) -> None:
+        with pytest.raises(ConfigurationError) as info:
+            FeishuConfig(webhook_url=URL + "\nfoo")
+        assert "abc-token" not in str(info.value)
 
     def test_secrets_hidden_from_repr(self) -> None:
         text = repr(FeishuConfig(webhook_url=URL, secret="topsecret"))
@@ -171,3 +192,113 @@ class TestFeishuErrors:
         urlopen.return_value = fake_response(body)
         with pytest.raises(SendError):
             self.channel().send("hi")
+
+    @pytest.mark.parametrize(
+        "body",
+        [
+            {},
+            {"error": "down"},
+            {"code": False},
+            {"code": True},
+            {"code": None},
+            {"code": "0"},
+            {"code": 0.0},
+            {"StatusCode": False},
+            {"StatusCode": "0"},
+            {"code": "0", "StatusCode": 0},
+        ],
+    )
+    def test_missing_or_non_integer_code(self, urlopen, body: dict) -> None:
+        urlopen.return_value = fake_response(body)
+        with pytest.raises(SendError) as info:
+            self.channel().send("hi")
+        assert info.value.response == body
+
+    @pytest.mark.parametrize(
+        "exc",
+        [
+            http.client.IncompleteRead(b"{", 10),
+            http.client.BadStatusLine("garbage"),
+            http.client.RemoteDisconnected("closed"),
+            http.client.InvalidURL(f"URL can't contain control characters. {URL!r}"),
+        ],
+    )
+    def test_http_protocol_error(self, urlopen, exc: Exception) -> None:
+        urlopen.side_effect = exc
+        with pytest.raises(SendError) as info:
+            self.channel().send("hi")
+        assert info.value.__cause__ is exc
+        assert "abc-token" not in str(info.value)
+
+    def test_incomplete_read_while_reading_body(self, urlopen) -> None:
+        resp = fake_response(b"")
+        resp.read.side_effect = http.client.IncompleteRead(b"{", 10)
+        urlopen.return_value = resp
+        with pytest.raises(SendError):
+            self.channel().send("hi")
+
+    def test_network_error_message_redacts_url(self, urlopen) -> None:
+        urlopen.side_effect = urllib.error.URLError(f"failed for {URL}")
+        with pytest.raises(SendError) as info:
+            self.channel().send("hi")
+        assert "abc-token" not in str(info.value)
+
+
+class _Handler(BaseHTTPRequestHandler):
+    requests: list = []
+
+    def _reply(self) -> None:
+        length = int(self.headers.get("Content-Length") or 0)
+        _Handler.requests.append((self.command, self.path, self.rfile.read(length)))
+        if self.path.startswith("/redirect/"):
+            self.send_response(int(self.path.rsplit("/", 1)[1]))
+            self.send_header("Location", "/ok")
+            self.send_header("Content-Length", "0")
+            self.end_headers()
+            return
+        body = b"{}" if self.path == "/ok-empty" else b'{"code": 0, "msg": "success"}'
+        self.send_response(200)
+        self.send_header("Content-Length", str(len(body)))
+        self.end_headers()
+        self.wfile.write(body)
+
+    do_GET = do_POST = _reply
+
+    def log_message(self, *args: Any) -> None:
+        pass
+
+
+@pytest.fixture
+def local_server():
+    _Handler.requests = []
+    server = HTTPServer(("127.0.0.1", 0), _Handler)
+    thread = threading.Thread(target=server.serve_forever, daemon=True)
+    thread.start()
+    try:
+        yield f"http://127.0.0.1:{server.server_port}"
+    finally:
+        server.shutdown()
+        server.server_close()
+
+
+class TestFeishuRealHttp:
+    """Exercise the real urllib stack against a localhost server (no external network)."""
+
+    def test_success(self, local_server: str) -> None:
+        result = FeishuChannel(FeishuConfig(webhook_url=local_server + "/hook")).send("hi")
+        assert result.response == {"code": 0, "msg": "success"}
+        method, path, body = _Handler.requests[0]
+        assert (method, path) == ("POST", "/hook")
+        assert json.loads(body) == {"msg_type": "text", "content": {"text": "hi"}}
+
+    @pytest.mark.parametrize("status", [301, 302, 303, 307, 308])
+    def test_redirect_is_not_followed(self, local_server: str, status: int) -> None:
+        channel = FeishuChannel(FeishuConfig(webhook_url=f"{local_server}/redirect/{status}"))
+        with pytest.raises(SendError) as info:
+            channel.send("hi")
+        assert info.value.code == status
+        assert [r[1] for r in _Handler.requests] == [f"/redirect/{status}"]
+
+    def test_success_without_code_is_error(self, local_server: str) -> None:
+        with pytest.raises(SendError):
+            FeishuChannel(FeishuConfig(webhook_url=local_server + "/ok-empty")).send("hi")

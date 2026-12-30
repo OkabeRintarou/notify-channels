@@ -65,6 +65,14 @@ class TestEmailConfig:
     def test_port_defaults(self, kwargs: dict, port: int) -> None:
         assert make_config(**kwargs).port == port
 
+    def test_valid_addr_specs_accepted(self) -> None:
+        cfg = make_config(
+            sender="no-reply@localhost",
+            recipients=["first.last+tag@sub.example-mail.com", "o'neil_x=y@EXAMPLE.org"],
+        )
+        assert cfg.sender == "no-reply@localhost"
+        assert len(cfg.recipients) == 2
+
     def test_password_hidden_from_repr(self) -> None:
         assert "s3cret" not in repr(make_config())
 
@@ -90,6 +98,28 @@ class TestEmailConfig:
             {"username": None, "password": "x"},
             {"username": ""},
             {"default_subject": "line1\nline2"},
+            {"default_subject": "line1\u2028line2"},
+            {"default_subject": "line1\x0bline2"},
+            {"timeout": float("nan")},
+            {"timeout": float("inf")},
+            {"sender": ["bot@example.com"]},
+            {"sender": None},
+            {"sender": "Bot <bot@example.com>"},
+            {"recipients": "a@"},
+            {"recipients": "@example.com"},
+            {"recipients": "a@@example.com"},
+            {"recipients": "<v@b.com> NOTIFY=SUCCESS"},
+            {"recipients": "v@b.com NOTIFY=SUCCESS"},
+            {"recipients": "<a@example.com>"},
+            {"recipients": "a b@example.com"},
+            {"recipients": "a@example..com"},
+            {"recipients": "a.@example.com"},
+            {"recipients": "a@-example.com"},
+            {"recipients": "a@example.com\t"},
+            {"recipients": "ü@example.com"},
+            {"recipients": 123},
+            {"recipients": [None]},
+            {"cc": "c@"},
         ],
     )
     def test_invalid_config(self, kwargs: dict) -> None:
@@ -181,7 +211,15 @@ class TestEmailSend:
             EmailChannel(make_config()).send(text)  # type: ignore[arg-type]
         smtp_cls.assert_not_called()
 
-    @pytest.mark.parametrize("title", ["a\r\nBcc: x@example.com", 5])
+    @pytest.mark.parametrize(
+        "title",
+        [
+            "a\r\nBcc: x@example.com",
+            "Alert\n",
+            *(f"Alert{ch}x" for ch in "\x0b\x0c\x1c\x1d\x1e\x85\u2028\u2029"),
+            5,
+        ],
+    )
     def test_invalid_title(self, smtp_mocks, title: object) -> None:
         smtp_cls, _ = smtp_mocks
         with pytest.raises(MessageError):
