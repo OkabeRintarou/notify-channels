@@ -177,7 +177,7 @@ class FeishuChannel(NotificationChannel):
         """
         self._validate(text, title)
         if template is not None:
-            if template not in CARD_TEMPLATES:
+            if not isinstance(template, str) or template not in CARD_TEMPLATES:
                 raise MessageError(f"unknown card template {template!r} (supported: {', '.join(sorted(CARD_TEMPLATES))})")
             if not title:
                 raise MessageError("card template requires a title")

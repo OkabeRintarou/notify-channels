@@ -1,5 +1,7 @@
 from __future__ import annotations
 
+import time
+
 import pytest
 
 from notify_channels import html_to_text, markdown_to_html
@@ -77,6 +79,53 @@ class TestMarkdownInline:
         assert markdown_to_html(source) == f"<p>{expected}</p>"
 
 
+class TestCodeSpanBoundaries:
+    @pytest.mark.parametrize(
+        "source, expected",
+        [
+            ("x ```a`", "x ```a`"),
+            ("``` `a`", "``` <code>a</code>"),
+            ("`a`` b", "`a`` b"),
+            ("`` ` ``", "<code>`</code>"),
+            ("``a`b``", "<code>a`b</code>"),
+            ("`a` `b`", "<code>a</code> <code>b</code>"),
+            ("`` `x` `` and `y`", "<code>`x`</code> and <code>y</code>"),
+            ("a ```` b", "a ```` b"),
+            ("a ` b", "a ` b"),
+        ],
+    )
+    def test_runs_must_match_exact_length(self, source: str, expected: str) -> None:
+        assert markdown_to_html(source) == f"<p>{expected}</p>"
+
+
+class TestLinearTime:
+    N = 50_000
+
+    @pytest.mark.parametrize(
+        "source",
+        [
+            "x " + "`" * (N // 2) + " " + "a" * (N // 2),
+            "`` ` " * (N // 5),
+            "```" + "a" * N + "`",
+            "```" + " " * N + "`",
+            "*a " * (N // 3),
+            "**a " * (N // 4),
+            "***a " * (N // 5),
+            "~~a " * (N // 4),
+            " _a" * (N // 3),
+            " __a" * (N // 4),
+            "*a* **b** ~~c~~ _d_ " * (N // 20),
+            "# a" + " " * N + "x",
+            "[a](" * (N // 4),
+        ],
+        ids=lambda s: repr(s[:12]),
+    )
+    def test_adversarial_input_is_fast(self, source: str) -> None:
+        started = time.perf_counter()
+        markdown_to_html(source)
+        assert time.perf_counter() - started < 1.0
+
+
 class TestMarkdownXss:
     @pytest.mark.parametrize(
         "url",
@@ -134,6 +183,19 @@ class TestHtmlToText:
     def test_unsafe_or_duplicate_hrefs_not_appended(self) -> None:
         assert html_to_text('<a href="javascript:alert(1)">x</a>') == "x"
         assert html_to_text('<a href="https://e.com">https://e.com</a>') == "https://e.com"
+
+    @pytest.mark.parametrize(
+        "source, expected",
+        [
+            ('<template><ul><li><a href="https://hidden.example/leak">secret</a></li></ul></template><p>Visible</p>', "Visible"),
+            ('<head><a href="https://secret.example/x">h</a></head><body><p>Body</p></body>', "Body"),
+            ("<template><pre></template><p>a   b</p>", "a b"),
+            ("<head><title>T</title></head><pre>x</pre><p>a   b</p>", "x\n\na b"),
+            ("<style><li>x</li></style><script><a href='https://s.example'>s</a></script><p>ok</p>", "ok"),
+        ],
+    )
+    def test_skipped_subtrees_are_fully_suppressed(self, source: str, expected: str) -> None:
+        assert html_to_text(source) == expected
 
     def test_empty(self) -> None:
         assert html_to_text("<p></p><script>x</script>") == ""

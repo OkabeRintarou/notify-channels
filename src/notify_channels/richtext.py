@@ -14,28 +14,96 @@ All text is HTML-escaped, so raw HTML in the source is shown literally rather th
 
 from __future__ import annotations
 
+import bisect
 import html
 import re
 from html.parser import HTMLParser
-from typing import List, Match, Optional, Tuple
+from typing import Callable, Dict, List, Match, Optional, Tuple
 
 __all__ = ["markdown_to_html", "html_to_text"]
 
 _SAFE_URL = re.compile(r"(?:https?://|mailto:)[^\s<>\"'`\\\x00-\x1f\x7f]+", re.IGNORECASE)
 _PLACEHOLDER = re.compile(r"\x00(\d+)\x00")
-_CODE_SPAN = re.compile(r"(`+)(.+?)(?<!`)\1(?!`)", re.DOTALL)
+_BACKTICK_RUN = re.compile(r"`+")
 _LINK = re.compile(r"\[([^\[\]\n]+)\]\(\s*((?:[^()\s]|\([^()\s]*\))+)\s*\)")
-_EMPHASIS: Tuple[Tuple["re.Pattern[str]", str, str], ...] = (
-    (re.compile(r"\*\*\*(?=\S)(.+?)(?<=\S)\*\*\*", re.DOTALL), "<strong><em>", "</em></strong>"),
-    (re.compile(r"\*\*(?=\S)(.+?)(?<=\S)\*\*", re.DOTALL), "<strong>", "</strong>"),
-    (re.compile(r"(?<!\w)__(?=\S)(.+?)(?<=\S)__(?!\w)", re.DOTALL), "<strong>", "</strong>"),
-    (re.compile(r"~~(?=\S)(.+?)(?<=\S)~~", re.DOTALL), "<del>", "</del>"),
-    (re.compile(r"\*(?=[^\s*])(.+?)(?<=[^\s*])\*", re.DOTALL), "<em>", "</em>"),
-    (re.compile(r"(?<!\w)_(?=[^\s_])(.+?)(?<=[^\s_])_(?!\w)", re.DOTALL), "<em>", "</em>"),
+
+
+def _is_word(ch: str) -> bool:
+    return ch.isalnum() or ch == "_"
+
+
+class _Delimiter:
+    """An emphasis rule ``DELIM inner DELIM`` (inner non-empty, never starting/ending with
+    whitespace or any char in ``edge``; ``intraword=False`` forbids word chars just outside).
+
+    Matching is equivalent to the lazy regex ``DELIM(?=..)(.+?)(?<=..)DELIM`` applied left to
+    right, but runs in O(n log n): all valid closer positions are found in one pass and the
+    nearest one after each opener is located by binary search, so unmatched delimiters cannot
+    cause backtracking blow-ups.
+    """
+
+    def __init__(self, delim: str, open_tag: str, close_tag: str, *, edge: str = "", intraword: bool = True) -> None:
+        self.delim = delim
+        self.open_tag = open_tag
+        self.close_tag = close_tag
+        self.edge = edge
+        self.intraword = intraword
+
+    def _inner_edge_ok(self, ch: str) -> bool:
+        return not ch.isspace() and ch not in self.edge
+
+    def _closers(self, text: str) -> List[int]:
+        size, positions, start = len(self.delim), [], text.find(self.delim, 1)
+        while start != -1:
+            after = start + size
+            if self._inner_edge_ok(text[start - 1]) and (
+                self.intraword or after == len(text) or not _is_word(text[after])
+            ):
+                positions.append(start)
+            start = text.find(self.delim, start + 1)
+        return positions
+
+    def sub(self, text: str, render: Callable[[str], str]) -> str:
+        if self.delim not in text:
+            return text
+        size, closers = len(self.delim), self._closers(text)
+        out: List[str] = []
+        i = last = 0
+        while True:
+            i = text.find(self.delim, i)
+            if i == -1:
+                break
+            inner_start = i + size
+            if (
+                inner_start < len(text)
+                and self._inner_edge_ok(text[inner_start])
+                and (self.intraword or i == 0 or not _is_word(text[i - 1]))
+            ):
+                k = bisect.bisect_left(closers, inner_start + 1)
+                if k < len(closers):
+                    end = closers[k]
+                    out.append(text[last:i])
+                    out.append(render(text[inner_start:end]))
+                    i = last = end + size
+                    continue
+                # No closer beyond this opener means none beyond any later opener either.
+                break
+            i += 1
+        out.append(text[last:])
+        return "".join(out)
+
+
+_EMPHASIS: Tuple[_Delimiter, ...] = (
+    _Delimiter("***", "<strong><em>", "</em></strong>"),
+    _Delimiter("**", "<strong>", "</strong>"),
+    _Delimiter("__", "<strong>", "</strong>", intraword=False),
+    _Delimiter("~~", "<del>", "</del>"),
+    _Delimiter("*", "<em>", "</em>", edge="*"),
+    _Delimiter("_", "<em>", "</em>", edge="_", intraword=False),
 )
 
-_FENCE = re.compile(r"^ {0,3}(`{3,}|~{3,})[ \t]*([^\s`]*)[^`]*$")
-_HEADING = re.compile(r"^ {0,3}(#{1,6})[ \t]+(.+?)(?:[ \t]+#+)?[ \t]*$")
+_FENCE_OPEN = re.compile(r" {0,3}(`{3,}|~{3,})")
+_HEADING = re.compile(r" {0,3}(#{1,6})[ \t]+(.*)")
 _HR = re.compile(r"^ {0,3}([-*_])(?:[ \t]*\1){2,}[ \t]*$")
 _UL_ITEM = re.compile(r"^[ \t]*[-*+][ \t]+(.*)$")
 _OL_ITEM = re.compile(r"^[ \t]*(\d{1,9})[.)][ \t]+(.*)$")
@@ -54,18 +122,44 @@ class _InlineRenderer:
         return f"\x00{len(self._stash) - 1}\x00"
 
     def render(self, text: str) -> str:
-        text = _CODE_SPAN.sub(self._code, text)
+        text = self._code_spans(text)
         text = _LINK.sub(self._link, text)
         text = self._emphasis(html.escape(text, quote=False))
         while _PLACEHOLDER.search(text):
             text = _PLACEHOLDER.sub(lambda m: self._stash[int(m.group(1))], text)
         return text
 
-    def _code(self, match: Match[str]) -> str:
-        content = match.group(2)
-        if content.strip():
-            content = content.strip()
-        return self._keep(f"<code>{html.escape(content, quote=False)}</code>")
+    def _code_spans(self, text: str) -> str:
+        """Replace code spans in linear time: a backtick run opens a span that is closed by the
+        next run of exactly the same length; runs without such a partner stay literal."""
+        runs = [(m.start(), m.end() - m.start()) for m in _BACKTICK_RUN.finditer(text)]
+        if not runs:
+            return text
+        by_length: Dict[int, List[int]] = {}
+        for index, (_, length) in enumerate(runs):
+            by_length.setdefault(length, []).append(index)
+        cursor = {length: 0 for length in by_length}
+        out: List[str] = []
+        last = k = 0
+        while k < len(runs):
+            start, length = runs[k]
+            same, pos = by_length[length], cursor[length]
+            while pos < len(same) and same[pos] <= k:
+                pos += 1
+            cursor[length] = pos
+            if pos == len(same):
+                k += 1
+                continue
+            closer = same[pos]
+            content = text[start + length : runs[closer][0]]
+            if content.strip():
+                content = content.strip()
+            out.append(text[last:start])
+            out.append(self._keep(f"<code>{html.escape(content, quote=False)}</code>"))
+            last = runs[closer][0] + length
+            k = closer + 1
+        out.append(text[last:])
+        return "".join(out)
 
     def _link(self, match: Match[str]) -> str:
         label = self._emphasis(html.escape(match.group(1), quote=False))
@@ -76,9 +170,10 @@ class _InlineRenderer:
 
     def _emphasis(self, text: str, start: int = 0) -> str:
         for index in range(start, len(_EMPHASIS)):
-            pattern, open_tag, close_tag = _EMPHASIS[index]
-            text = pattern.sub(
-                lambda m: self._keep(open_tag + self._emphasis(m.group(1), index + 1) + close_tag), text
+            rule = _EMPHASIS[index]
+            text = rule.sub(
+                text,
+                lambda inner: self._keep(rule.open_tag + self._emphasis(inner, index + 1) + rule.close_tag),
             )
         return text
 
@@ -103,8 +198,9 @@ def markdown_to_html(source: str) -> str:
     i = 0
     while i < len(lines):
         line = lines[i]
-        fence = _FENCE.match(line)
-        if fence:
+        fence = _FENCE_OPEN.match(line)
+        info = line[fence.end():] if fence else ""
+        if fence and "`" not in info:
             flush_paragraph()
             marker = fence.group(1)
             closing = re.compile(rf"^ {{0,3}}{re.escape(marker[0])}{{{len(marker)},}}[ \t]*$")
@@ -114,7 +210,8 @@ def markdown_to_html(source: str) -> str:
                 body.append(lines[i])
                 i += 1
             i += 1
-            lang = fence.group(2)
+            words = info.split(None, 1)
+            lang = words[0] if words else ""
             attr = f' class="language-{html.escape(lang)}"' if lang and _LANG.fullmatch(lang) else ""
             out.append(f"<pre><code{attr}>{html.escape(chr(10).join(body), quote=False)}</code></pre>")
             continue
@@ -128,10 +225,11 @@ def markdown_to_html(source: str) -> str:
             i += 1
             continue
         heading = _HEADING.match(line)
-        if heading:
+        content = _heading_text(heading.group(2)) if heading else ""
+        if heading and content:
             flush_paragraph()
             level = len(heading.group(1))
-            out.append(f"<h{level}>{_inline(heading.group(2))}</h{level}>")
+            out.append(f"<h{level}>{_inline(content)}</h{level}>")
             i += 1
             continue
         if _UL_ITEM.match(line) or _OL_ITEM.match(line):
@@ -142,6 +240,15 @@ def markdown_to_html(source: str) -> str:
         i += 1
     flush_paragraph()
     return "\n".join(out)
+
+
+def _heading_text(raw: str) -> str:
+    """Heading text without trailing whitespace and an optional closing ``#`` sequence."""
+    text = raw.rstrip(" \t")
+    without_closing = text.rstrip("#")
+    if without_closing != text and without_closing[-1:] in (" ", "\t"):
+        text = without_closing.rstrip(" \t")
+    return text
 
 
 def _parse_list(lines: List[str], i: int, out: List[str]) -> int:
@@ -193,6 +300,8 @@ class _TextExtractor(HTMLParser):
         if tag in self._SKIP:
             self._skip += 1
             return
+        if self._skip:
+            return
         if tag in self._PARAGRAPH:
             self.parts.append("\n\n")
         elif tag in self._LINE:
@@ -211,6 +320,8 @@ class _TextExtractor(HTMLParser):
     def handle_endtag(self, tag: str) -> None:
         if tag in self._SKIP:
             self._skip = max(0, self._skip - 1)
+            return
+        if self._skip:
             return
         if tag == "pre":
             self._pre = max(0, self._pre - 1)
