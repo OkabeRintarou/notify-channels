@@ -302,3 +302,155 @@ class TestFeishuRealHttp:
     def test_success_without_code_is_error(self, local_server: str) -> None:
         with pytest.raises(SendError):
             FeishuChannel(FeishuConfig(webhook_url=local_server + "/ok-empty")).send("hi")
+
+
+class TestFeishuCard:
+    def test_markdown_format_sends_interactive_card(self, urlopen) -> None:
+        result = FeishuChannel(FeishuConfig(webhook_url=URL)).send("**hi** [x](https://e.com)", title="CI", format="markdown")
+        _, payload = sent_request(urlopen)
+        assert payload == {
+            "msg_type": "interactive",
+            "card": {
+                "config": {"wide_screen_mode": True},
+                "header": {"title": {"tag": "plain_text", "content": "CI"}},
+                "elements": [{"tag": "markdown", "content": "**hi** [x](https://e.com)"}],
+            },
+        }
+        assert result.channel == "feishu"
+
+    def test_card_without_title_has_no_header(self, urlopen) -> None:
+        FeishuChannel(FeishuConfig(webhook_url=URL)).send("body", format="markdown")
+        _, payload = sent_request(urlopen)
+        assert "header" not in payload["card"]
+
+    def test_card_is_signed(self, urlopen) -> None:
+        with mock.patch("notify_channels.feishu_channel.time.time", return_value=1700000000):
+            FeishuChannel(FeishuConfig(webhook_url=URL, secret="abc")).send("x", format="markdown")
+        _, payload = sent_request(urlopen)
+        assert payload["msg_type"] == "interactive"
+        assert payload["timestamp"] == "1700000000"
+        assert payload["sign"] == gen_sign(1700000000, "abc")
+
+    def test_send_card_template(self, urlopen) -> None:
+        FeishuChannel(FeishuConfig(webhook_url=URL)).send_card("down!", title="Alert", template="red")
+        _, payload = sent_request(urlopen)
+        assert payload["card"]["header"] == {"title": {"tag": "plain_text", "content": "Alert"}, "template": "red"}
+
+    @pytest.mark.parametrize(
+        "kwargs",
+        [
+            {"text": "x", "title": "t", "template": "pink"},
+            {"text": "x", "template": "red"},
+            {"text": "", "title": "t"},
+            {"text": "x", "title": 1},
+        ],
+    )
+    def test_send_card_validation(self, urlopen, kwargs: dict) -> None:
+        text = kwargs.pop("text")
+        with pytest.raises(MessageError):
+            FeishuChannel(FeishuConfig(webhook_url=URL)).send_card(text, **kwargs)
+        urlopen.assert_not_called()
+
+    def test_html_format_rejected(self, urlopen) -> None:
+        with pytest.raises(MessageError, match="does not support format 'html'"):
+            FeishuChannel(FeishuConfig(webhook_url=URL)).send("<b>x</b>", format="html")
+        urlopen.assert_not_called()
+
+    def test_unknown_format_rejected(self, urlopen) -> None:
+        with pytest.raises(MessageError):
+            FeishuChannel(FeishuConfig(webhook_url=URL)).send("x", format="card")  # type: ignore[arg-type]
+        urlopen.assert_not_called()
+
+    def test_card_api_error(self, urlopen) -> None:
+        urlopen.return_value = fake_response({"code": 11246, "msg": "card content invalid"})
+        with pytest.raises(SendError) as info:
+            FeishuChannel(FeishuConfig(webhook_url=URL)).send("x", format="markdown")
+        assert info.value.code == 11246
+
+
+POST_CONTENT = [
+    [{"tag": "text", "text": "Build "}, {"tag": "a", "text": "#42", "href": "https://ci.example.com/42"}],
+    [{"tag": "at", "user_id": "all"}, {"tag": "text", "text": " failed", "un_escape": True}],
+    [{"tag": "img", "image_key": "img_v2_xxx"}],
+]
+
+
+class TestFeishuPost:
+    def test_post_payload(self, urlopen) -> None:
+        FeishuChannel(FeishuConfig(webhook_url=URL)).send_post("CI report", POST_CONTENT)
+        _, payload = sent_request(urlopen)
+        assert payload == {
+            "msg_type": "post",
+            "content": {"post": {"zh_cn": {"title": "CI report", "content": POST_CONTENT}}},
+        }
+
+    def test_post_lang_and_signature(self, urlopen) -> None:
+        with mock.patch("notify_channels.feishu_channel.time.time", return_value=1700000000):
+            FeishuChannel(FeishuConfig(webhook_url=URL, secret="abc")).send_post(
+                "", [[{"tag": "text", "text": "hi"}]], lang="en_us"
+            )
+        _, payload = sent_request(urlopen)
+        assert payload["content"]["post"] == {"en_us": {"title": "", "content": [[{"tag": "text", "text": "hi"}]]}}
+        assert payload["sign"] == gen_sign(1700000000, "abc")
+
+    def test_post_does_not_alias_caller_content(self, urlopen) -> None:
+        element = {"tag": "text", "text": "hi"}
+        payload = FeishuChannel(FeishuConfig(webhook_url=URL)).build_post_payload("t", [[element]])
+        payload["content"]["post"]["zh_cn"]["content"][0][0]["text"] = "changed"
+        assert element["text"] == "hi"
+
+    @pytest.mark.parametrize(
+        "content",
+        [
+            [],
+            None,
+            "text",
+            [[]],
+            [[], []],
+            ["text"],
+            [[{"text": "no tag"}]],
+            [[{"tag": "bold", "text": "x"}]],
+            [[{"tag": "text"}]],
+            [[{"tag": "text", "text": 1}]],
+            [[{"tag": "a", "text": "x"}]],
+            [[{"tag": "a", "text": "x", "href": "javascript:alert(1)"}]],
+            [[{"tag": "a", "text": "x", "href": "https://ok.example/\"x"}]],
+            [[{"tag": "at", "user_id": ""}]],
+            [[{"tag": "img"}]],
+            [["not a mapping"]],
+            [[{"tag": ["text"], "text": "x"}]],
+            [[{"tag": "text", "text": "x", "style": {1, 2}}]],
+        ],
+    )
+    def test_post_content_validation(self, urlopen, content: Any) -> None:
+        with pytest.raises(MessageError):
+            FeishuChannel(FeishuConfig(webhook_url=URL)).send_post("t", content)
+        urlopen.assert_not_called()
+
+    @pytest.mark.parametrize("kwargs", [{"title": None}, {"lang": "zh-CN"}, {"lang": "chinese"}, {"lang": 1}])
+    def test_post_title_and_lang_validation(self, urlopen, kwargs: dict) -> None:
+        params: dict = {"title": "t", "content": [[{"tag": "text", "text": "x"}]]}
+        params.update(kwargs)
+        title, content = params.pop("title"), params.pop("content")
+        with pytest.raises(MessageError):
+            FeishuChannel(FeishuConfig(webhook_url=URL)).send_post(title, content, **params)
+        urlopen.assert_not_called()
+
+    def test_post_http_protocol_error_wrapped(self, urlopen) -> None:
+        urlopen.side_effect = http.client.IncompleteRead(b"{", 10)
+        with pytest.raises(SendError):
+            FeishuChannel(FeishuConfig(webhook_url=URL)).send_post("t", POST_CONTENT)
+
+
+class TestFeishuRichRealHttp:
+    def test_card_over_real_http(self, local_server: str) -> None:
+        FeishuChannel(FeishuConfig(webhook_url=local_server + "/hook")).send_card("**x**", title="T", template="green")
+        method, _, body = _Handler.requests[0]
+        assert method == "POST"
+        assert json.loads(body)["card"]["header"]["template"] == "green"
+
+    def test_post_redirect_rejected(self, local_server: str) -> None:
+        with pytest.raises(SendError) as info:
+            FeishuChannel(FeishuConfig(webhook_url=local_server + "/redirect/302")).send_post("t", POST_CONTENT)
+        assert info.value.code == 302
+        assert len(_Handler.requests) == 1

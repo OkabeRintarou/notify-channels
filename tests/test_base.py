@@ -41,3 +41,39 @@ def test_base_validates_text(text: object) -> None:
 def test_send_error_str() -> None:
     assert str(SendError("boom", channel="x")) == "[x] boom"
     assert str(SendError("boom", channel="x", code=42)) == "[x] boom (code=42)"
+
+
+class RichChannel(RecordingChannel):
+    name = "rich"
+    supported_formats = frozenset({"text", "markdown"})
+
+    def _send_formatted(self, text: str, title: Optional[str], format: str) -> SendResult:
+        self.sent.append((text, title, format))
+        return SendResult(channel=self.name)
+
+
+def test_v1_subclass_still_defaults_to_text() -> None:
+    ch = RecordingChannel()
+    ch.send("hello", format="text")
+    assert ch.sent == [("hello", None)]
+
+
+@pytest.mark.parametrize("fmt", ["markdown", "html"])
+def test_unsupported_format_rejected(fmt: str) -> None:
+    ch = RecordingChannel()
+    with pytest.raises(MessageError, match="does not support"):
+        ch.send("hello", format=fmt)  # type: ignore[arg-type]
+    assert ch.sent == []
+
+
+@pytest.mark.parametrize("fmt", ["rtf", "", "Text", None, ["text"]])
+def test_unknown_format_rejected(fmt: object) -> None:
+    with pytest.raises(MessageError, match="unknown format"):
+        RichChannel().send("hello", format=fmt)  # type: ignore[arg-type]
+
+
+def test_rich_format_dispatch() -> None:
+    ch = RichChannel()
+    ch.send("**hi**", title="t", format="markdown")
+    ch.send("plain")
+    assert ch.sent == [("**hi**", "t", "markdown"), ("plain", None)]

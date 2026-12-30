@@ -275,3 +275,74 @@ class TestEmailErrors:
         smtp_cls.return_value.starttls.side_effect = smtplib.SMTPNotSupportedError("no tls")
         with pytest.raises(SendError):
             EmailChannel(make_config()).send("hi")
+
+
+class TestEmailRichFormats:
+    def sent_message(self, smtp_cls):
+        return smtp_cls.return_value.send_message.call_args[0][0]
+
+    def test_text_format_is_single_plain_part(self, smtp_mocks) -> None:
+        smtp_cls, _ = smtp_mocks
+        EmailChannel(make_config()).send("**not bold**", format="text")
+        msg = self.sent_message(smtp_cls)
+        assert not msg.is_multipart()
+        assert msg.get_content_type() == "text/plain"
+        assert msg.get_content().strip() == "**not bold**"
+
+    def test_markdown_is_multipart_alternative(self, smtp_mocks) -> None:
+        smtp_cls, _ = smtp_mocks
+        source = "# Deploy\n**done** in `prod` — [log](https://ci.example.com/1)\n\n- a\n- b"
+        result = EmailChannel(make_config()).send(source, title="CI <ok> & fine", format="markdown")
+
+        msg = self.sent_message(smtp_cls)
+        assert msg.get_content_type() == "multipart/alternative"
+        plain, rich = msg.get_payload()
+        assert plain.get_content_type() == "text/plain"
+        assert plain.get_content().strip() == source
+        assert rich.get_content_type() == "text/html"
+        assert rich.get_content_charset() == "utf-8"
+        body = rich.get_content()
+        assert "<h1>Deploy</h1>" in body
+        assert "<strong>done</strong> in <code>prod</code> — " in body
+        assert '<a href="https://ci.example.com/1">log</a>' in body
+        assert "<ul><li>a</li><li>b</li></ul>" in body
+        assert "<title>CI &lt;ok&gt; &amp; fine</title>" in body
+        assert msg["Subject"] == "CI <ok> & fine"
+        assert result.response["message_id"] == msg["Message-ID"]
+
+    def test_markdown_xss_is_neutralized(self, smtp_mocks) -> None:
+        smtp_cls, _ = smtp_mocks
+        EmailChannel(make_config()).send("<script>x()</script> [a](javascript:alert(1))", format="markdown")
+        body = self.sent_message(smtp_cls).get_payload()[1].get_content()
+        assert "<script>" not in body and "javascript:" not in body
+        assert "&lt;script&gt;" in body
+
+    def test_html_is_sent_verbatim_with_text_fallback(self, smtp_mocks) -> None:
+        smtp_cls, _ = smtp_mocks
+        source = "<h1>Report</h1><p>All <b>green</b>.</p><ul><li>a</li><li>b</li></ul>"
+        EmailChannel(make_config()).send(source, format="html")
+        msg = self.sent_message(smtp_cls)
+        assert msg.get_content_type() == "multipart/alternative"
+        plain, rich = msg.get_payload()
+        assert plain.get_content().strip() == "Report\n\nAll green.\n\n- a\n- b"
+        assert rich.get_content().strip() == source
+
+    def test_html_without_text_uses_generic_fallback(self, smtp_mocks) -> None:
+        smtp_cls, _ = smtp_mocks
+        EmailChannel(make_config()).send('<img src="cid:chart">', format="html")
+        plain = self.sent_message(smtp_cls).get_payload()[0].get_content()
+        assert "HTML" in plain
+
+    @pytest.mark.parametrize("fmt", ["rtf", "MARKDOWN", None, 1])
+    def test_unknown_format(self, smtp_mocks, fmt: object) -> None:
+        smtp_cls, _ = smtp_mocks
+        with pytest.raises(MessageError):
+            EmailChannel(make_config()).send("hi", format=fmt)  # type: ignore[arg-type]
+        smtp_cls.assert_not_called()
+
+    def test_rich_send_errors_are_wrapped(self, smtp_mocks) -> None:
+        smtp_cls, _ = smtp_mocks
+        smtp_cls.return_value.send_message.side_effect = smtplib.SMTPDataError(554, b"rejected")
+        with pytest.raises(SendError) as info:
+            EmailChannel(make_config()).send("**x**", format="markdown")
+        assert info.value.code == 554
