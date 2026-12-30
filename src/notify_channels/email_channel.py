@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import html
 import math
 import re
 import smtplib
@@ -11,8 +12,9 @@ from email.message import EmailMessage
 from email.utils import formatdate, make_msgid
 from typing import Optional, Sequence, Tuple, Union
 
-from .base import NotificationChannel, SendResult
+from .base import MessageFormat, NotificationChannel, SendResult
 from .exceptions import ConfigurationError, MessageError, SendError
+from .richtext import html_to_text, markdown_to_html
 
 Recipients = Union[str, Sequence[str]]
 
@@ -94,20 +96,33 @@ class EmailConfig:
         _check_header("default_subject", self.default_subject, ConfigurationError)
 
 
+_HTML_FALLBACK = "This message contains HTML content. Please view it in an HTML-capable mail client."
+
+
+def _html_document(body: str, title: str) -> str:
+    return (
+        '<!DOCTYPE html>\n<html><head><meta charset="utf-8">'
+        f"<title>{html.escape(title)}</title></head>\n<body>\n{body}\n</body></html>\n"
+    )
+
+
 def _check_header(name: str, value: str, exc: type) -> None:
     if not isinstance(value, str) or any(ch in _LINE_BREAKS for ch in value):
         raise exc(f"{name} must be a single-line string")
 
 
 class EmailChannel(NotificationChannel):
-    """Send plain-text email through an SMTP server.
+    """Send email through an SMTP server.
 
     ``title`` is used as the subject (falls back to ``config.default_subject``).
+    ``format="text"`` sends ``text/plain``; ``"markdown"`` and ``"html"`` send
+    ``multipart/alternative`` with a ``text/plain`` fallback and a ``text/html`` part.
     The returned :class:`SendResult` has ``response["message_id"]`` and
     ``response["refused"]`` (recipients refused by the server, normally empty).
     """
 
     name = "email"
+    supported_formats = frozenset({"text", "markdown", "html"})
 
     def __init__(self, config: EmailConfig, *, ssl_context: Optional[ssl.SSLContext] = None) -> None:
         if not isinstance(config, EmailConfig):
@@ -115,7 +130,7 @@ class EmailChannel(NotificationChannel):
         self.config = config
         self._ssl_context = ssl_context
 
-    def build_message(self, text: str, title: Optional[str] = None) -> EmailMessage:
+    def build_message(self, text: str, title: Optional[str] = None, format: MessageFormat = "text") -> EmailMessage:
         cfg = self.config
         subject = cfg.default_subject if title is None else title
         _check_header("title", subject, MessageError)
@@ -127,12 +142,26 @@ class EmailChannel(NotificationChannel):
             msg["Cc"] = ", ".join(cfg.cc)
         msg["Date"] = formatdate(localtime=True)
         msg["Message-ID"] = make_msgid()
-        msg.set_content(text, charset="utf-8")
+        if format == "text":
+            msg.set_content(text, charset="utf-8")
+        elif format == "markdown":
+            msg.set_content(text, charset="utf-8")
+            msg.add_alternative(_html_document(markdown_to_html(text), subject), subtype="html", charset="utf-8")
+        elif format == "html":
+            msg.set_content(html_to_text(text) or _HTML_FALLBACK, charset="utf-8")
+            msg.add_alternative(text, subtype="html", charset="utf-8")
+        else:
+            raise MessageError(f"unknown format {format!r}")
         return msg
 
     def _send(self, text: str, title: Optional[str]) -> SendResult:
+        return self._deliver(self.build_message(text, title))
+
+    def _send_formatted(self, text: str, title: Optional[str], format: MessageFormat) -> SendResult:
+        return self._deliver(self.build_message(text, title, format))
+
+    def _deliver(self, msg: EmailMessage) -> SendResult:
         cfg = self.config
-        msg = self.build_message(text, title)
         to_addrs = list(cfg.recipients) + list(cfg.cc)
         context = self._ssl_context or ssl.create_default_context()
         try:
